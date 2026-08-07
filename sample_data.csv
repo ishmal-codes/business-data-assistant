@@ -1,0 +1,16 @@
+date,product_name,category,quantity_sold,unit_price,total_revenue,region
+2025-01-05,Wireless Mouse,Electronics,45,15.99,719.55,North
+2025-01-05,Office Chair,Furniture,12,89.99,1079.88,South
+2025-01-06,USB Cable,Electronics,120,5.99,718.80,North
+2025-01-06,Desk Lamp,Furniture,30,24.99,749.70,East
+2025-01-07,Wireless Mouse,Electronics,38,15.99,607.62,South
+2025-01-08,Bluetooth Speaker,Electronics,25,45.99,1149.75,West
+2025-01-08,Office Chair,Furniture,8,89.99,719.92,North
+2025-01-09,Notebook Set,Stationery,200,3.99,798.00,East
+2025-01-10,Desk Lamp,Furniture,22,24.99,549.78,South
+2025-01-10,Bluetooth Speaker,Electronics,19,45.99,873.81,North
+2025-01-11,USB Cable,Electronics,95,5.99,569.05,West
+2025-01-12,Notebook Set,Stationery,150,3.99,598.50,South
+2025-01-13,Wireless Mouse,Electronics,52,15.99,831.48,East
+2025-01-14,Office Chair,Furniture,15,89.99,1349.85,West
+2025-01-15,Bluetooth Speaker,Electronics,30,45.99,1379.70,South
