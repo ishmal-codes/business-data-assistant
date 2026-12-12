@@ -1,32 +1,73 @@
+import io
 import os
 import re
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
 import pandas as pd
 import pdfplumber
-import plotly.express as px
-import streamlit as st
 from docx import Document
 from dotenv import load_dotenv
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from openai import OpenAI
+from pydantic import BaseModel
 
 load_dotenv()
 
-client = OpenAI(
-    api_key=os.getenv("GROQ_API_KEY"), base_url="https://api.groq.com/openai/v1"
-)
-
 MODEL_NAME = "llama-3.3-70b-versatile"
-
-st.set_page_config(page_title="Business Data Assistant", layout="wide")
-st.title("📊 Ask Your Business Data Anything")
-st.caption("Upload your sales data and ask questions in plain English")
-
-if "chat_history" not in st.session_state:
-    st.session_state.chat_history = []
+BASE_DIR = Path(__file__).resolve().parent
+FRONTEND_DIST_DIR = BASE_DIR / "frontend" / "dist"
+SAMPLE_DATA_PATH = BASE_DIR / "sample_data.csv"
 
 
-# ============ FILE PARSERS ============
+def get_llm_client() -> OpenAI:
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        raise RuntimeError(
+            "GROQ_API_KEY is not set. Add GROQ_API_KEY to your .env file or environment variables."
+        )
+    return OpenAI(api_key=api_key, base_url="https://api.groq.com/openai/v1")
 
-def extract_table_from_pdf(pdf_file):
+
+app = FastAPI(title="Ask Your Business Data Anything - Dialogix v1.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+if (FRONTEND_DIST_DIR / "assets").exists():
+    app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST_DIR / "assets")), name="assets")
+
+# In-memory session store (keyed by session_id)
+SESSIONS: Dict[str, Dict[str, Any]] = {}
+
+
+def get_session(session_id: Optional[str]) -> tuple[str, Dict[str, Any]]:
+    sid = session_id or "default"
+    if sid not in SESSIONS:
+        SESSIONS[sid] = {
+            "df": None,
+            "safe_df": None,
+            "reverse_map": {},
+            "month_helpers": [],
+            "filename": None,
+            "file_size": None,
+            "schema": [],
+            "chat_history": [],
+        }
+    return sid, SESSIONS[sid]
+
+
+# ============ FILE PARSERS (Preserved Core Logic) ============
+
+
+def extract_table_from_pdf(pdf_file) -> Optional[pd.DataFrame]:
     best_table = None
     best_size = 0
     with pdfplumber.open(pdf_file) as pdf:
@@ -56,7 +97,7 @@ def extract_table_from_pdf(pdf_file):
     return df
 
 
-def extract_table_from_docx(docx_file):
+def extract_table_from_docx(docx_file) -> Optional[pd.DataFrame]:
     doc = Document(docx_file)
     best_table = None
     best_size = 0
@@ -86,7 +127,8 @@ def extract_table_from_docx(docx_file):
 
 # ============ COLUMN NAME SANITIZATION ============
 
-def make_safe_column_names(columns):
+
+def make_safe_column_names(columns: List[Any]) -> Dict[Any, str]:
     used = set()
     mapping = {}
     for col in columns:
@@ -104,7 +146,7 @@ def make_safe_column_names(columns):
     return mapping
 
 
-def restore_friendly_names(result, reverse_map):
+def restore_friendly_names(result: Any, reverse_map: Dict[str, str]) -> Any:
     """Translate safe internal column names back to friendly names, and drop
     internal helper columns (like month ordering helpers) before the client
     ever sees the answer. Never raises."""
@@ -136,12 +178,7 @@ def restore_friendly_names(result, reverse_map):
         return result
 
 
-# ============ MONTH-ORDER HELPER (THE NEW FIX) ============
-# AI-generated code often gets chronological ordering wrong for month-name
-# columns (sorting "April, August, December..." alphabetically instead of
-# Jan-Dec). Rather than hoping the AI writes correct month logic every time,
-# we detect month-name columns automatically and add a ready-made numeric
-# ordering column the AI can just sort by - removing the guesswork entirely.
+# ============ MONTH-ORDER HELPER ============
 
 MONTH_ORDER = [
     "january", "february", "march", "april", "may", "june", "july",
@@ -150,7 +187,7 @@ MONTH_ORDER = [
 MONTH_RANK = {m: i + 1 for i, m in enumerate(MONTH_ORDER)}
 
 
-def add_month_order_helpers(df):
+def add_month_order_helpers(df: pd.DataFrame) -> tuple[pd.DataFrame, List[tuple[str, str]]]:
     df = df.copy()
     added_cols = []
     for col in list(df.columns):
@@ -169,9 +206,10 @@ def add_month_order_helpers(df):
     return df, added_cols
 
 
-# ============ RESULT FORMATTING (fallback path only) ============
+# ============ RESULT FORMATTING ============
 
-def format_result(result):
+
+def format_result(result: Any) -> str:
     try:
         if isinstance(result, pd.DataFrame):
             if result.empty:
@@ -199,7 +237,7 @@ def format_result(result):
         return f"Result formatting error: {str(e)}"
 
 
-def summarize_for_synthesis(result):
+def summarize_for_synthesis(result: Any) -> str:
     try:
         if isinstance(result, pd.DataFrame):
             if result.empty:
@@ -233,13 +271,13 @@ PREDICTION_KEYWORDS = [
 ]
 
 
-def is_prediction_question(question):
+def is_prediction_question(question: str) -> bool:
     q = question.lower()
     return any(keyword in q for keyword in PREDICTION_KEYWORDS)
 
 
 PREDICTION_MESSAGE = (
-    "⚠️ This dataset contains historical data only. Future predictions or "
+    "This dataset contains historical data only. Future predictions or "
     "forecasting aren't available from this data — I can only analyze what "
     "has already happened."
 )
@@ -247,7 +285,8 @@ PREDICTION_MESSAGE = (
 
 # ============ STEP 1: DATA EXTRACTION ============
 
-def generate_extraction_code(question, safe_df, history, month_helpers):
+
+def generate_extraction_code(question: str, safe_df: pd.DataFrame, history: list, month_helpers: list) -> str:
     schema = f"Columns (use these EXACT names, nothing else): {list(safe_df.columns)}\n"
     schema += f"Data types:\n{safe_df.dtypes.to_string()}\n"
     schema += f"Sample rows:\n{safe_df.head(3).to_string()}"
@@ -285,37 +324,26 @@ question. Do NOT write explanations or narrative text - that is handled separate
 RULES:
 1. Assign the extracted data to a variable called `result` - a number, pandas Series, pandas
    DataFrame (relevant columns only), or a small Python dict. Never write a pre-composed sentence.
-2. If a chart is explicitly requested, also build a Plotly Express figure assigned to `fig`.
-3. ALWAYS use bracket notation df['column_name'] - NEVER dot notation like df.column_name.
-4. Only reference columns that appear EXACTLY in the schema above.
-5. Limit any returned DataFrame to at most 30 rows.
-6. Keep code short and simple - prefer basic groupby/filter/sort/mean/sum over complex logic.
+2. ALWAYS use bracket notation df['column_name'] - NEVER dot notation like df.column_name.
+3. Only reference columns that appear EXACTLY in the schema above.
+4. Limit any returned DataFrame to at most 30 rows.
+5. Keep code short and simple - prefer basic groupby/filter/sort/mean/sum over complex logic.
+6. When aggregating by category/product/region/date, return a DataFrame with the grouping column
+   and the aggregated numeric column(s) (using `.reset_index()`).
 
 EXAMPLES OF GOOD STYLE:
-# Comparison of two items across their rows:
-result = df[df['product'].isin(['A', 'B'])][['product', 'return_rate']]
+# Top 5 products by revenue:
+result = df.groupby('product_name')['total_revenue'].sum().sort_values(ascending=False).head(5).reset_index()
 
 # Trend across months (using the order helper column):
 result = df[df['product'] == 'X'].sort_values('month_order')[['month', 'revenue']]
 
-# Reasoning question needing text context:
-result = df[df['product'] == 'X'][['month', 'units_sold', 'profit', 'business_insight']]
-
-# A total/aggregate ALONGSIDE supporting detail rows - use a dict, NEVER broadcast
-# the total into a repeated column of a DataFrame (that looks like an error later):
-subset = df[df['product'] == 'X']
-result = {{
-    "total_revenue": subset['revenue'].sum(),
-    "return_rate_min": subset['return_rate'].min(),
-    "return_rate_max": subset['return_rate'].max(),
-    "rows": subset[['month', 'revenue', 'return_rate', 'sales_manager_comment']].to_dict(orient="records"),
-}}
-
-10. Never use print() statements - they have no effect. Only assign to `result` (and `fig`).
+7. Never use print() statements - they have no effect. Only assign to `result`.
 
 Return ONLY raw executable Python code. No markdown fences, no comments, no explanations.
 """
 
+    client = get_llm_client()
     response = client.chat.completions.create(
         model=MODEL_NAME,
         max_tokens=1000,
@@ -327,31 +355,31 @@ Return ONLY raw executable Python code. No markdown fences, no comments, no expl
     return code
 
 
-def run_generated_code(code, safe_df):
-    local_vars = {"df": safe_df, "pd": pd, "px": px}
+def run_generated_code(code: str, safe_df: pd.DataFrame):
+    local_vars = {"df": safe_df, "pd": pd}
     try:
-        exec(code, {"pd": pd, "px": px}, local_vars)
+        exec(code, {"pd": pd}, local_vars)
         result = local_vars.get("result", "No result produced")
-        fig = local_vars.get("fig", None)
-        return result, fig, None
+        return result, None
     except Exception as e:
-        return None, None, str(e)
+        return None, str(e)
 
 
-def extract_data_with_retry(question, safe_df, history, month_helpers, max_retries=4):
+def extract_data_with_retry(question: str, safe_df: pd.DataFrame, history: list, month_helpers: list, max_retries: int = 4):
     try:
         code = generate_extraction_code(question, safe_df, history, month_helpers)
     except Exception as e:
-        return None, f"Couldn't reach the AI service: {e}", None, "FINAL_FAILURE"
+        return None, f"Couldn't reach the AI service: {e}", "FINAL_FAILURE"
 
     last_error = None
-    for attempt in range(max_retries):
-        result, fig, error = run_generated_code(code, safe_df)
+    for _ in range(max_retries):
+        result, error = run_generated_code(code, safe_df)
         if error is None:
-            return code, result, fig, None
+            return code, result, None
 
         last_error = error
         try:
+            client = get_llm_client()
             fix_prompt = f"""This pandas extraction code failed with error: {error}
 
 Available columns (bracket notation only, e.g. df['col_name']): {list(safe_df.columns)}
@@ -378,12 +406,13 @@ result = "EXTRACTION_FAILED"
             last_error = str(e)
             break
 
-    return code, last_error, None, "FINAL_FAILURE"
+    return code, last_error, "FINAL_FAILURE"
 
 
-# ============ STEP 2: SYNTHESIS ============
+# ============ STEP 2: SYNTHESIS & STRUCTURED INSIGHTS ============
 
-def synthesize_answer(question, result, history):
+
+def synthesize_answer(question: str, result: Any, history: list) -> str:
     data_summary = summarize_for_synthesis(result)
 
     history_snippet = ""
@@ -401,188 +430,431 @@ def synthesize_answer(question, result, history):
 Here is the exact data that was extracted from their dataset to answer this question:
 {data_summary}
 
-Write a clear, professional answer using ONLY the data above. Rules:
+Write a clear, concise summary answer using ONLY the data above. Rules:
 - Never invent numbers, facts, or reasons not supported by the data given.
-- If the question asks "why", "should", "how", "pattern", "justify", "compare", or otherwise
-  needs reasoning: structure your answer as 3-6 concise bullet points (each starting with "* "),
-  citing specific numbers or quoted comments from the data.
-- If the question is a simple direct lookup: answer directly in 1-2 sentences, optionally with
-  a short supporting bullet or two.
+- Start with a direct, scannable 1-2 sentence executive summary citing key figures.
+- If helpful, add 2-3 short bullet points (each starting with "* ").
 - If the data is empty or doesn't answer the question, say so plainly instead of guessing.
 - Never discuss forecasts or future periods - reason only about what already happened.
 - Use markdown bold (**like this**) around key numbers and important terms.
-- Be concise - aim for under 150 words unless the question genuinely needs more.
+- Be concise - aim for under 110 words.
 """
 
+    client = get_llm_client()
     response = client.chat.completions.create(
         model=MODEL_NAME,
-        max_tokens=700,
+        max_tokens=500,
         temperature=0.3,
         messages=[{"role": "user", "content": prompt}],
     )
     return response.choices[0].message.content.strip()
 
 
+def _format_metric_value(val: float, col_name: str = "") -> str:
+    lower = col_name.lower()
+    is_currency = any(k in lower for k in ["revenue", "sales", "price", "cost", "profit", "amount", "total"])
+    prefix = "$" if is_currency else ""
+    abs_val = abs(val)
+    if abs_val >= 1_000_000:
+        return f"{prefix}{val / 1_000_000:,.2f}M"
+    if abs_val >= 10_000:
+        return f"{prefix}{val / 1_000:,.1f}K"
+    if float(val).is_integer() and not is_currency:
+        return f"{int(val):,}"
+    return f"{prefix}{val:,.2f}"
+
+
+def _clean_col_title(name: str) -> str:
+    return str(name).replace("_", " ").strip().title()
+
+
+def build_structured_insights(
+    question: str,
+    result: Any,
+    df: pd.DataFrame,
+) -> tuple[Optional[Dict[str, Any]], List[Dict[str, str]], List[Dict[str, Any]]]:
+    """Build chart_data, kpi_summary (3 metrics), and export_rows from extracted result."""
+    chart_data: Optional[Dict[str, Any]] = None
+    kpi_summary: List[Dict[str, str]] = []
+    export_rows: List[Dict[str, Any]] = []
+
+    work_df: Optional[pd.DataFrame] = None
+
+    if isinstance(result, pd.DataFrame) and not result.empty:
+        work_df = result.copy()
+    elif isinstance(result, pd.Series) and not result.empty:
+        idx_name = result.index.name or "Category"
+        val_name = result.name or "Value"
+        work_df = result.reset_index()
+        work_df.columns = [idx_name, val_name]
+
+    if work_df is not None and not work_df.empty:
+        # Prepare export rows (limit to 100 for payload safety)
+        export_df = work_df.head(100).copy()
+        export_rows = export_df.fillna("").to_dict(orient="records")
+
+        numeric_cols = [c for c in work_df.columns if pd.api.types.is_numeric_dtype(work_df[c])]
+        non_numeric_cols = [c for c in work_df.columns if c not in numeric_cols]
+
+        if numeric_cols:
+            primary_num = numeric_cols[0]
+            label_col = non_numeric_cols[0] if non_numeric_cols else None
+
+            chart_df = work_df.head(12).copy()
+            if label_col:
+                labels = [str(x) for x in chart_df[label_col].tolist()]
+            else:
+                labels = [f"Row {i + 1}" for i in range(len(chart_df))]
+
+            bar_values = [
+                round(float(x), 2) if pd.notna(x) else 0.0
+                for x in chart_df[primary_num].tolist()
+            ]
+
+            # Build trend line values: use second numeric column if available,
+            # otherwise compute % share of total so the combo chart is always grounded.
+            if len(numeric_cols) >= 2:
+                sec_col = numeric_cols[1]
+                line_label = _clean_col_title(sec_col)
+                line_values = [
+                    round(float(x), 2) if pd.notna(x) else 0.0
+                    for x in chart_df[sec_col].tolist()
+                ]
+            else:
+                total_sum = sum(bar_values) or 1.0
+                line_label = "Share (%)"
+                line_values = [round((v / total_sum) * 100, 1) for v in bar_values]
+
+            chart_data = {
+                "title": f"{_clean_col_title(primary_num)} by {_clean_col_title(label_col)}" if label_col else _clean_col_title(primary_num),
+                "labels": labels,
+                "bar_label": _clean_col_title(primary_num),
+                "bar_values": bar_values,
+                "line_label": line_label,
+                "line_values": line_values,
+                "is_currency": any(
+                    k in primary_num.lower()
+                    for k in ["revenue", "sales", "price", "cost", "profit", "amount", "total"]
+                ),
+            }
+
+            # Compute 3 grounded KPIs
+            series_vals = pd.to_numeric(work_df[primary_num], errors="coerce").dropna()
+            total_val = float(series_vals.sum()) if not series_vals.empty else 0.0
+            avg_val = float(series_vals.mean()) if not series_vals.empty else 0.0
+
+            top_label = "Top Item"
+            top_val_str = "—"
+            growth_str = "—"
+            if not series_vals.empty:
+                max_idx = series_vals.idxmax()
+                max_val = float(series_vals.loc[max_idx])
+                top_name = str(work_df.loc[max_idx, label_col]) if label_col else f"Row {max_idx}"
+                top_val_str = f"{top_name} ({_format_metric_value(max_val, primary_num)})"
+                if avg_val > 0:
+                    vs_avg = ((max_val - avg_val) / avg_val) * 100
+                    growth_str = f"+{vs_avg:.1f}% vs avg"
+                else:
+                    growth_str = f"{len(work_df)} records"
+
+            kpi_summary = [
+                {
+                    "label": f"Total {_clean_col_title(primary_num)}",
+                    "value": _format_metric_value(total_val, primary_num),
+                    "subtext": f"Across {len(work_df)} results",
+                    "highlight": True,
+                },
+                {
+                    "label": "Top Performer",
+                    "value": top_val_str,
+                    "subtext": f"Highest {_clean_col_title(primary_num).lower()}",
+                    "highlight": False,
+                },
+                {
+                    "label": "Average / Spread",
+                    "value": _format_metric_value(avg_val, primary_num),
+                    "subtext": growth_str,
+                    "highlight": False,
+                },
+            ]
+    elif isinstance(result, (int, float)):
+        kpi_summary = [
+            {
+                "label": "Query Result",
+                "value": _format_metric_value(float(result), question),
+                "subtext": "Computed from active dataset",
+                "highlight": True,
+            },
+            {
+                "label": "Dataset Rows",
+                "value": f"{len(df):,}",
+                "subtext": "Total records scanned",
+                "highlight": False,
+            },
+            {
+                "label": "Schema Columns",
+                "value": str(len(df.columns)),
+                "subtext": "Available fields",
+                "highlight": False,
+            },
+        ]
+    elif isinstance(result, dict):
+        items = list(result.items())[:3]
+        for idx, (k, v) in enumerate(items):
+            val_display = _format_metric_value(float(v), str(k)) if isinstance(v, (int, float)) else str(v)[:40]
+            kpi_summary.append({
+                "label": _clean_col_title(str(k)),
+                "value": val_display,
+                "subtext": "Extracted metric",
+                "highlight": idx == 0,
+            })
+
+    # Ensure we always return 3 KPI blocks if dataset is loaded and kpi_summary is short
+    if not kpi_summary and df is not None:
+        kpi_summary = [
+            {
+                "label": "Rows Analyzed",
+                "value": f"{len(df):,}",
+                "subtext": "Active dataset",
+                "highlight": True,
+            },
+            {
+                "label": "Columns",
+                "value": str(len(df.columns)),
+                "subtext": "Detected schema fields",
+                "highlight": False,
+            },
+            {
+                "label": "Query Status",
+                "value": "Complete",
+                "subtext": "Historical analysis",
+                "highlight": False,
+            },
+        ]
+
+    return chart_data, kpi_summary, export_rows
+
+
 # ============ ORCHESTRATOR ============
 
-def answer_question(question, safe_df, reverse_map, month_helpers, history, debug_mode=False):
+
+def answer_question(
+    question: str,
+    df: pd.DataFrame,
+    safe_df: pd.DataFrame,
+    reverse_map: Dict[str, str],
+    month_helpers: list,
+    history: list,
+) -> Dict[str, Any]:
     if is_prediction_question(question):
-        return "", PREDICTION_MESSAGE, None
+        return {
+            "question": question,
+            "answer_text": PREDICTION_MESSAGE,
+            "chart_data": None,
+            "kpi_summary": [
+                {"label": "Mode", "value": "Historical Only", "subtext": "Forecasting disabled", "highlight": True},
+                {"label": "Rows Available", "value": f"{len(df):,}", "subtext": "Past records", "highlight": False},
+                {"label": "Columns", "value": str(len(df.columns)), "subtext": "Schema fields", "highlight": False},
+            ],
+            "export_rows": [],
+            "schema": [str(c) for c in df.columns],
+            "code": "",
+        }
 
-    code, result, fig, hard_error = extract_data_with_retry(question, safe_df, history, month_helpers)
+    code, result, hard_error = extract_data_with_retry(question, safe_df, history, month_helpers)
 
-    if hard_error == "FINAL_FAILURE":
-        if debug_mode:
-            return code or "", f"⚠️ Debug info - extraction error: {result}", None
-        return code or "", "I couldn't process that question. Try rephrasing it or asking about a specific column.", None
-
-    if isinstance(result, str) and result.strip() == "EXTRACTION_FAILED":
-        return code, "I couldn't process that question. Try rephrasing it or asking about a specific column.", None
+    if hard_error == "FINAL_FAILURE" or (isinstance(result, str) and result.strip() == "EXTRACTION_FAILED"):
+        err_msg = (
+            str(result)
+            if hard_error == "FINAL_FAILURE" and "GROQ_API_KEY" in str(result)
+            else "I couldn't process that question. Try rephrasing it or asking about a specific column."
+        )
+        return {
+            "question": question,
+            "answer_text": err_msg,
+            "chart_data": None,
+            "kpi_summary": [],
+            "export_rows": [],
+            "schema": [str(c) for c in df.columns],
+            "code": code or "",
+        }
 
     result = restore_friendly_names(result, reverse_map)
 
     try:
         final_text = synthesize_answer(question, result, history)
-    except Exception as e:
-        fallback = format_result(result)
-        if debug_mode:
-            fallback = f"⚠️ Debug info - synthesis error: {e}\n\n{fallback}"
-        return code, fallback, fig
+    except Exception:
+        final_text = format_result(result)
 
-    return code, final_text, fig
+    chart_data, kpi_summary, export_rows = build_structured_insights(question, result, df)
+
+    return {
+        "question": question,
+        "answer_text": final_text,
+        "chart_data": chart_data,
+        "kpi_summary": kpi_summary,
+        "export_rows": export_rows,
+        "schema": [str(c) for c in df.columns],
+        "code": code or "",
+    }
 
 
-# ============ DATA SOURCE SELECTION ============
+def _format_file_size(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / (1024 * 1024):.1f} MB"
 
-st.write("**Choose your data source:**")
-source_type = st.radio(
-    "Data source",
-    ["Upload CSV/Excel", "Upload PDF", "Upload Word (.docx)", "Use sample demo data"],
-    label_visibility="collapsed",
-    horizontal=True,
-)
 
-debug_mode = st.checkbox("🔧 Debug mode (show raw errors)", value=False)
-
-df = None
-
-if source_type == "Upload CSV/Excel":
-    uploaded_file = st.file_uploader("Upload your file", type=["csv", "xlsx"])
-    if uploaded_file:
-        try:
-            if uploaded_file.name.endswith(".csv"):
-                df = pd.read_csv(uploaded_file)
-            else:
-                df = pd.read_excel(uploaded_file)
-        except Exception as e:
-            st.error(f"Couldn't read that file: {e}")
-
-elif source_type == "Upload PDF":
-    st.caption("⚠️ Works best with text-based PDFs that contain clear tables (not scanned images)")
-    pdf_file = st.file_uploader("Upload a PDF with tabular data", type=["pdf"])
-    if pdf_file:
-        with st.spinner("Extracting table from PDF..."):
-            try:
-                df = extract_table_from_pdf(pdf_file)
-                if df is None or df.empty:
-                    st.error(
-                        "Couldn't find a usable table in this PDF. "
-                        "Works best with text-based PDFs — scanned/image PDFs aren't supported."
-                    )
-                    df = None
-            except Exception as e:
-                st.error(f"Couldn't process this PDF: {e}")
-
-elif source_type == "Upload Word (.docx)":
-    st.caption("⚠️ Your document must contain a table (not just plain paragraphs of text)")
-    docx_file = st.file_uploader("Upload a Word document with a table", type=["docx"])
-    if docx_file:
-        with st.spinner("Extracting table from document..."):
-            try:
-                df = extract_table_from_docx(docx_file)
-                if df is None or df.empty:
-                    st.error(
-                        "Couldn't find a table in this document. "
-                        "Make sure your data is in an actual Word table, not just typed text."
-                    )
-                    df = None
-            except Exception as e:
-                st.error(f"Couldn't process this document: {e}")
-
-elif source_type == "Use sample demo data":
-    df = pd.read_csv("sample_data.csv")
-
-# ============ MAIN APP ============
-
-if df is not None:
+def _store_dataframe(session: Dict[str, Any], df: pd.DataFrame, filename: str, size_bytes: int) -> Dict[str, Any]:
     col_map = make_safe_column_names(list(df.columns))
     reverse_map = {v: k for k, v in col_map.items()}
     safe_df = df.rename(columns=col_map)
     safe_df, month_helpers = add_month_order_helpers(safe_df)
+    schema = [str(c) for c in df.columns]
 
-    st.success(f"Loaded {len(df)} rows, {len(df.columns)} columns")
-    with st.expander("Preview data"):
-        st.dataframe(df.head())
+    session["df"] = df
+    session["safe_df"] = safe_df
+    session["reverse_map"] = reverse_map
+    session["month_helpers"] = month_helpers
+    session["filename"] = filename
+    session["file_size"] = _format_file_size(size_bytes)
+    session["schema"] = schema
 
-    st.write("Try asking:")
-    col1, col2, col3 = st.columns(3)
-    example_q = None
-    if col1.button("Top 5 products by revenue"):
-        example_q = "What are the top 5 products by total revenue?"
-    if col2.button("Revenue by region (chart)"):
-        example_q = "Show me total revenue by region as a bar chart"
-    if col3.button("Sales trend over time"):
-        example_q = "Show me total revenue by date as a line chart"
+    return {
+        "filename": filename,
+        "file_size": session["file_size"],
+        "row_count": int(len(df)),
+        "col_count": int(len(df.columns)),
+        "schema": schema,
+    }
 
-    if example_q:
-        with st.spinner("Analyzing your data..."):
-            code, answer_text, fig = answer_question(
-                example_q, safe_df, reverse_map, month_helpers,
-                st.session_state.chat_history, debug_mode
-            )
-        st.session_state.chat_history.append({
-            "question": example_q,
-            "answer_summary": answer_text,
-            "code": code or "",
-            "fig": fig,
-        })
 
-    with st.form(key="question_form", clear_on_submit=True):
-        question = st.text_input(
-            "Or ask your own question:",
-            placeholder="Type your question and press Enter...",
-        )
-        submitted = st.form_submit_button("Ask", type="primary")
+# ============ API ENDPOINTS ============
 
-    if st.button("Clear conversation"):
-        st.session_state.chat_history = []
-        st.rerun()
 
-    if submitted and question:
-        with st.spinner("Analyzing your data..."):
-            code, answer_text, fig = answer_question(
-                question, safe_df, reverse_map, month_helpers,
-                st.session_state.chat_history, debug_mode
-            )
-        st.session_state.chat_history.append({
-            "question": question,
-            "answer_summary": answer_text,
-            "code": code or "",
-            "fig": fig,
-        })
+class AskRequest(BaseModel):
+    question: str
+    session_id: Optional[str] = "default"
 
-    if st.session_state.chat_history:
-        st.divider()
-        st.subheader("Conversation")
-        for i, turn in enumerate(reversed(st.session_state.chat_history)):
-            with st.chat_message("user"):
-                st.write(turn["question"])
-            with st.chat_message("assistant"):
-                st.markdown(turn["answer_summary"])
-                if turn["fig"] is not None:
-                    st.plotly_chart(turn["fig"], use_container_width=True, key=f"chart_{i}")
-                if turn["code"]:
-                    with st.expander("See the code"):
-                        st.code(turn["code"], language="python")
-else:
-    st.info("Choose a data source above to get started.")
+
+class SessionRequest(BaseModel):
+    session_id: Optional[str] = "default"
+
+
+@app.get("/")
+def serve_index():
+    index_file = FRONTEND_DIST_DIR / "index.html"
+    if index_file.exists():
+        return FileResponse(str(index_file))
+    return {"status": "ok", "message": "FastAPI backend running. Start React frontend or build frontend/dist."}
+
+
+@app.get("/api/state")
+def get_state(session_id: str = "default"):
+    sid, session = get_session(session_id)
+    df = session["df"]
+    return {
+        "session_id": sid,
+        "loaded": df is not None,
+        "filename": session["filename"],
+        "file_size": session["file_size"],
+        "row_count": int(len(df)) if df is not None else 0,
+        "col_count": int(len(df.columns)) if df is not None else 0,
+        "schema": session["schema"],
+        "chat_history": session["chat_history"],
+    }
+
+
+@app.post("/api/demo")
+def load_demo(req: SessionRequest = SessionRequest()):
+    sid, session = get_session(req.session_id)
+    if not SAMPLE_DATA_PATH.exists():
+        raise HTTPException(status_code=404, detail="sample_data.csv not found.")
+    df = pd.read_csv(SAMPLE_DATA_PATH)
+    size_bytes = SAMPLE_DATA_PATH.stat().st_size
+    meta = _store_dataframe(session, df, "sample_data.csv", size_bytes)
+    return {"session_id": sid, **meta}
+
+
+@app.post("/api/upload")
+async def upload_file(file: UploadFile = File(...), session_id: str = "default"):
+    sid, session = get_session(session_id)
+    raw = await file.read()
+    filename = file.filename or "uploaded_file"
+    ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
+
+    try:
+        bio = io.BytesIO(raw)
+        if ext == "csv":
+            df = pd.read_csv(bio)
+        elif ext in ("xlsx", "xls"):
+            df = pd.read_excel(bio)
+        elif ext == "pdf":
+            df = extract_table_from_pdf(bio)
+            if df is None or df.empty:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Couldn't find a usable table in this PDF. Works best with text-based PDFs.",
+                )
+        elif ext == "docx":
+            df = extract_table_from_docx(bio)
+            if df is None or df.empty:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Couldn't find a table in this Word document.",
+                )
+        else:
+            raise HTTPException(status_code=400, detail=f"Unsupported file type: .{ext}")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Couldn't read that file: {e}")
+
+    meta = _store_dataframe(session, df, filename, len(raw))
+    return {"session_id": sid, **meta}
+
+
+@app.post("/api/ask")
+def ask_question(req: AskRequest):
+    sid, session = get_session(req.session_id)
+    if session["df"] is None:
+        raise HTTPException(status_code=400, detail="Please upload a file or load Demo Data first.")
+
+    question = req.question.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="Question cannot be empty.")
+
+    payload = answer_question(
+        question=question,
+        df=session["df"],
+        safe_df=session["safe_df"],
+        reverse_map=session["reverse_map"],
+        month_helpers=session["month_helpers"],
+        history=session["chat_history"],
+    )
+
+    session["chat_history"].append({
+        "id": str(uuid.uuid4())[:8],
+        "question": question,
+        "answer_summary": payload["answer_text"],
+        "code": payload["code"],
+        "chart_data": payload["chart_data"],
+        "kpi_summary": payload["kpi_summary"],
+        "export_rows": payload["export_rows"],
+    })
+
+    return payload
+
+
+@app.post("/api/clear")
+def clear_history(req: SessionRequest = SessionRequest()):
+    sid, session = get_session(req.session_id)
+    session["chat_history"] = []
+    return {"session_id": sid, "cleared": True}
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("app:app", host="127.0.0.1", port=8000, reload=True)
