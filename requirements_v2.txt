@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+python-multipart
+pandas
+openpyxl
+openai
+python-dotenv
+pdfplumber
+python-docx
