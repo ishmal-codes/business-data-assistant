@@ -4,7 +4,6 @@ python-multipart
 pandas
 openpyxl
 openai
-plotly
 python-dotenv
 pdfplumber
 python-docx

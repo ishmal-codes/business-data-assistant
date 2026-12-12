@@ -1,7 +1,10 @@
+import base64
 import io
+import json
 import os
 import re
 import uuid
+import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -707,6 +710,24 @@ def _format_file_size(num_bytes: int) -> str:
     return f"{num_bytes / (1024 * 1024):.1f} MB"
 
 
+def encode_dataset_token(df: pd.DataFrame, filename: str, size_bytes: int) -> str:
+    """Serialize DataFrame into a compact zlib+base64 token for stateless serverless calls."""
+    payload = {
+        "filename": filename,
+        "size_bytes": size_bytes,
+        "split": json.loads(df.to_json(orient="split", date_format="iso")),
+    }
+    compressed = zlib.compress(json.dumps(payload).encode("utf-8"), level=6)
+    return base64.urlsafe_b64encode(compressed).decode("ascii")
+
+
+def decode_dataset_token(token: str) -> tuple[pd.DataFrame, str, int]:
+    raw = zlib.decompress(base64.urlsafe_b64decode(token.encode("ascii")))
+    payload = json.loads(raw.decode("utf-8"))
+    df = pd.read_json(io.StringIO(json.dumps(payload["split"])), orient="split")
+    return df, payload.get("filename", "uploaded_file"), int(payload.get("size_bytes", 0))
+
+
 def _store_dataframe(session: Dict[str, Any], df: pd.DataFrame, filename: str, size_bytes: int) -> Dict[str, Any]:
     col_map = make_safe_column_names(list(df.columns))
     reverse_map = {v: k for k, v in col_map.items()}
@@ -728,6 +749,7 @@ def _store_dataframe(session: Dict[str, Any], df: pd.DataFrame, filename: str, s
         "row_count": int(len(df)),
         "col_count": int(len(df.columns)),
         "schema": schema,
+        "dataset_token": encode_dataset_token(df, filename, size_bytes),
     }
 
 
@@ -737,10 +759,17 @@ def _store_dataframe(session: Dict[str, Any], df: pd.DataFrame, filename: str, s
 class AskRequest(BaseModel):
     question: str
     session_id: Optional[str] = "default"
+    dataset_token: Optional[str] = None
+    history: Optional[List[Dict[str, Any]]] = None
 
 
 class SessionRequest(BaseModel):
     session_id: Optional[str] = "default"
+
+
+@app.get("/api/health")
+def health_check():
+    return {"status": "ok"}
 
 
 @app.get("/")
@@ -819,6 +848,13 @@ async def upload_file(file: UploadFile = File(...), session_id: str = "default")
 @app.post("/api/ask")
 def ask_question(req: AskRequest):
     sid, session = get_session(req.session_id)
+    if session["df"] is None and req.dataset_token:
+        try:
+            restored_df, restored_name, restored_size = decode_dataset_token(req.dataset_token)
+            _store_dataframe(session, restored_df, restored_name, restored_size)
+        except Exception:
+            pass
+
     if session["df"] is None:
         raise HTTPException(status_code=400, detail="Please upload a file or load Demo Data first.")
 
@@ -826,13 +862,15 @@ def ask_question(req: AskRequest):
     if not question:
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
 
+    effective_history = session["chat_history"] if session["chat_history"] else (req.history or [])
+
     payload = answer_question(
         question=question,
         df=session["df"],
         safe_df=session["safe_df"],
         reverse_map=session["reverse_map"],
         month_helpers=session["month_helpers"],
-        history=session["chat_history"],
+        history=effective_history,
     )
 
     session["chat_history"].append({

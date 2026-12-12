@@ -33,6 +33,9 @@ export default function App() {
     col_count: 0,
     schema: [],
   })
+  const [datasetToken, setDatasetToken] = useState(
+    () => sessionStorage.getItem('dialogix_dataset_token') || ''
+  )
   const [turns, setTurns] = useState([])
   const [question, setQuestion] = useState('')
   const [loadingQuestion, setLoadingQuestion] = useState(null)
@@ -107,8 +110,12 @@ export default function App() {
         col_count: data.col_count,
         schema: data.schema || [],
       })
+      if (data.dataset_token) {
+        setDatasetToken(data.dataset_token)
+        sessionStorage.setItem('dialogix_dataset_token', data.dataset_token)
+      }
       showToast(`Loaded ${data.filename}`)
-      return true
+      return data.dataset_token || true
     } catch (err) {
       showToast(err.message || 'Error loading demo data')
       return false
@@ -117,6 +124,10 @@ export default function App() {
 
   const handleUploadFile = async (file) => {
     if (!file) return
+    if (file.size > 4.5 * 1024 * 1024) {
+      showToast('File exceeds 4.5 MB Vercel serverless limit. Please upload a smaller file.')
+      return
+    }
     const formData = new FormData()
     formData.append('file', file)
     showToast(`Uploading ${file.name}...`)
@@ -138,6 +149,10 @@ export default function App() {
         col_count: data.col_count,
         schema: data.schema || [],
       })
+      if (data.dataset_token) {
+        setDatasetToken(data.dataset_token)
+        sessionStorage.setItem('dialogix_dataset_token', data.dataset_token)
+      }
       showToast(`Loaded ${data.filename}`)
     } catch (err) {
       showToast(err.message || 'Could not upload file')
@@ -148,19 +163,31 @@ export default function App() {
     const q = rawQ.trim()
     if (!q || loadingQuestion) return
 
+    let activeToken = datasetToken
     if (!fileMeta.loaded) {
-      const ok = await handleLoadDemo()
-      if (!ok) return
+      const resToken = await handleLoadDemo()
+      if (!resToken) return
+      if (typeof resToken === 'string') activeToken = resToken
     }
 
     setQuestion('')
     setLoadingQuestion(q)
 
+    const recentHistory = turns.slice(-3).map((t) => ({
+      question: t.question,
+      answer_summary: t.answer_text || '',
+    }))
+
     try {
       const res = await fetch('/api/ask', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question: q, session_id: sessionId }),
+        body: JSON.stringify({
+          question: q,
+          session_id: sessionId,
+          dataset_token: activeToken || undefined,
+          history: recentHistory,
+        }),
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Query failed')
